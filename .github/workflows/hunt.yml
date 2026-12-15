@@ -32,10 +32,33 @@ jobs:
           OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
           OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
         run: |
+          set -euo pipefail
+          umask 077
           mkdir -p ~/.oci
           chmod 700 ~/.oci
 
-          printf '%s\n' "$OCI_PRIVATE_KEY" > ~/.oci/key.pem
+          if [[ -z "$OCI_PRIVATE_KEY" ]]; then
+            echo '::error::OCI_PRIVATE_KEY is empty or unavailable.'
+            exit 1
+          fi
+
+          printf '%s\n' "$OCI_PRIVATE_KEY" | tr -d '\r' > ~/.oci/key.pem
+          chmod 600 ~/.oci/key.pem
+
+          if ! openssl pkey -in ~/.oci/key.pem -passin pass: -check -noout; then
+            echo '::error::OCI_PRIVATE_KEY is not a valid unencrypted PEM private key. Upload the original PEM file using gh secret set.'
+            exit 1
+          fi
+
+          actual_fingerprint=$(openssl pkey -in ~/.oci/key.pem -passin pass: -pubout -outform DER | openssl dgst -md5 -c | awk '{print $NF}')
+          if [[ "${actual_fingerprint,,}" != "${OCI_FINGERPRINT,,}" ]]; then
+            echo '::error::OCI_FINGERPRINT does not match the API private key.'
+            exit 1
+          fi
+          echo 'OCI private key and fingerprint validated.'
+          if ! grep -qx 'OCI_API_KEY' ~/.oci/key.pem; then
+            printf '\nOCI_API_KEY\n' >> ~/.oci/key.pem
+          fi
 
           cat > ~/.oci/config <<EOF
           [DEFAULT]
