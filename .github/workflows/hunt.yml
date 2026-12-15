@@ -1,0 +1,141 @@
+
+name: Oracle Capacity Hunter
+
+on:
+  schedule:
+    - cron: '3,13,23,33,43,53 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+concurrency:
+  group: oracle-capacity-hunter
+  cancel-in-progress: false
+
+jobs:
+  hunt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+
+    steps:
+      - name: Install OCI CLI
+        run: |
+          python3 -m venv "$HOME/oci-env"
+          "$HOME/oci-env/bin/pip" install oci-cli
+          echo "$HOME/oci-env/bin" >> "$GITHUB_PATH"
+
+      - name: Configure OCI
+        env:
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+        run: |
+          mkdir -p ~/.oci
+          chmod 700 ~/.oci
+
+          printf '%s\n' "$OCI_PRIVATE_KEY" > ~/.oci/key.pem
+
+          cat > ~/.oci/config <<EOF
+          [DEFAULT]
+          user=$OCI_USER
+          fingerprint=$OCI_FINGERPRINT
+          tenancy=$OCI_TENANCY
+          region=eu-frankfurt-1
+          key_file=$HOME/.oci/key.pem
+          EOF
+
+          chmod 600 ~/.oci/key.pem ~/.oci/config
+
+      - name: Hunt for capacity
+        id: hunt
+        env:
+          STACK_ID: ${{ secrets.OCI_STACK_ID }}
+        run: |
+          set -euo pipefail
+
+          latest=$(oci resource-manager job list \
+            --stack-id "$STACK_ID" \
+            --sort-by TIMECREATED \
+            --sort-order DESC \
+            --limit 1)
+
+          state=$(jq -r '.data[0]["lifecycle-state"]' <<< "$latest")
+          job_id=$(jq -r '.data[0].id' <<< "$latest")
+          operation=$(jq -r '.data[0]["job-operation-details"].operation // .data[0].operation' <<< "$latest")
+
+          if [[ "$state" =~ ^(ACCEPTED|IN_PROGRESS|CANCELING)$ ]]; then
+            echo "Another job is running. Skipping."
+            exit 0
+          fi
+
+          if [[ "$operation" != "APPLY" ]]; then
+            echo "Unexpected previous job. Manual check required."
+            exit 1
+          fi
+
+          if [[ "$state" == "SUCCEEDED" ]]; then
+            echo "Server already created!"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "$state" != "FAILED" ]]; then
+            exit 1
+          fi
+
+          logs=$(oci resource-manager job get-job-logs-content \
+            --job-id "$job_id")
+
+          if ! grep -qi "out of host capacity" <<< "$logs"; then
+            echo "Unexpected OCI error."
+            exit 1
+          fi
+
+          job_id=$(oci resource-manager job create-apply-job \
+            --stack-id "$STACK_ID" \
+            --execution-plan-strategy AUTO_APPROVED \
+            --query 'data.id' \
+            --raw-output \
+            --no-retry)
+
+          for i in $(seq 1 24); do
+            state=$(oci resource-manager job get \
+              --job-id "$job_id" \
+              --query 'data."lifecycle-state"' \
+              --raw-output)
+
+            echo "Job state: $state"
+
+            case "$state" in
+              SUCCEEDED)
+                echo "Server successfully created!"
+                echo "found=true" >> "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+              FAILED)
+                logs=$(oci resource-manager job get-job-logs-content \
+                  --job-id "$job_id")
+
+                if grep -qi "out of host capacity" <<< "$logs"; then
+                  echo "No capacity. Retry on next schedule."
+                  exit 0
+                fi
+                exit 1
+                ;;
+              CANCELED)
+                exit 1
+                ;;
+            esac
+
+            sleep 10
+          done
+
+      - name: Disable workflow
+        if: ${{ failure() || steps.hunt.outputs.found == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --method PUT \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/hunt.yml/disable"
