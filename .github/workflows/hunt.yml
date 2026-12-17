@@ -116,12 +116,20 @@ jobs:
             exit 1
           fi
 
-          job_id=$(oci resource-manager job create-apply-job \
+          if ! job_id=$(oci resource-manager job create-apply-job \
             --stack-id "$STACK_ID" \
             --execution-plan-strategy AUTO_APPROVED \
             --query 'data.id' \
             --raw-output \
-            --no-retry)
+            --no-retry 2>&1); then
+            if grep -Eq '"code"[[:space:]]*:[[:space:]]*"TooManyRequests"' <<< "$job_id"; then
+              echo "OCI rate limit reached. Retry on next schedule."
+              exit 0
+            fi
+
+            printf '%s\n' "$job_id" >&2
+            exit 1
+          fi
 
           for i in $(seq 1 24); do
             state=$(oci resource-manager job get \
