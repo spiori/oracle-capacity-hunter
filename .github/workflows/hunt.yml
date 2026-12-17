@@ -116,8 +116,71 @@ jobs:
             exit 1
           fi
 
+          stack=$(oci resource-manager stack get --stack-id "$STACK_ID")
+          compartment=$(jq -er '.data."compartment-id"' <<< "$stack")
+          zone=$(jq -er '.data.variables.availability_zone // "1"' <<< "$stack")
+          if [[ ! "$zone" =~ ^[123]$ ]]; then
+            echo "Invalid availability_zone."
+            exit 1
+          fi
+
+          "$HOME/oci-env/bin/python" - "$STACK_ID" "$compartment" <<'PY'
+          import hashlib
+          import io
+          import sys
+          import zipfile
+          import oci
+
+          stack_id, compartment = sys.argv[1:]
+          config = oci.config.from_file()
+          manager = oci.resource_manager.ResourceManagerClient(config)
+          archive = manager.get_stack_tf_config(stack_id).data.content
+          with zipfile.ZipFile(io.BytesIO(archive)) as source:
+              digest = hashlib.sha256(source.read("main.tf")).hexdigest()
+              if source.namelist() != ["main.tf"] or digest != "3143b26442b17799542b3d49372861d0f1f4152c24ea7420c9ffecdc416d7c3f":
+                  sys.exit("Unexpected Terraform configuration. Check the three-zone ZIP.")
+
+          compute = oci.core.ComputeClient(config)
+          instances = oci.pagination.list_call_get_all_results(compute.list_instances, compartment).data
+          if any(vm.shape == "VM.Standard.A1.Flex" and vm.lifecycle_state != "TERMINATED" for vm in instances):
+              print("Existing A1 instance detected. Stopping to prevent duplicates.")
+              with open("stop-hunter", "w") as marker:
+                  marker.write("found=true\n")
+          PY
+          if [[ -f stop-hunter ]]; then
+            cat stop-hunter >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          created=$(jq -er '.data[0]."time-created"' <<< "$latest")
+          created_epoch=$(date -d "$created" +%s)
+          if (( $(date +%s) - created_epoch < 600 )); then
+            echo "Previous OCI job started less than ten minutes ago."
+            exit 0
+          fi
+
+          # Base rotation on the last accepted job so throttled requests keep their zone.
+          previous=$(jq -r '.data[0]."display-name" // ""' <<< "$latest")
+          if [[ "$previous" =~ ^Hunter-AD-([123])$ ]]; then
+            zone=${BASH_REMATCH[1]}
+          else
+            zone=1
+          fi
+          next=$((zone % 3 + 1))
+          echo "Trying Frankfurt AD-$next"
+          variables=$(jq -c --arg zone "$next" '.data.variables + {availability_zone: $zone}' <<< "$stack")
+          oci resource-manager stack update --stack-id "$STACK_ID" \
+            --variables "$variables" --force >/dev/null
+          current=$(oci resource-manager stack get --stack-id "$STACK_ID")
+          if [[ $(jq -r '.data.variables.availability_zone' <<< "$current") != "$next" ]] ||
+             [[ $(jq -r '.data."lifecycle-state"' <<< "$current") != ACTIVE ]]; then
+            echo "Stack update pending. Skipping apply."
+            exit 0
+          fi
+
           if ! job_id=$(oci resource-manager job create-apply-job \
             --stack-id "$STACK_ID" \
+            --display-name "Hunter-AD-$next" \
             --execution-plan-strategy AUTO_APPROVED \
             --query 'data.id' \
             --raw-output \
