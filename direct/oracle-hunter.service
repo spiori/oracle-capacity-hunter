@@ -1,0 +1,17 @@
+[Unit]
+Description=Frankfurt Oracle A1 capacity hunter
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=%h/oci-env/bin/python %h/.local/share/oracle-hunter/hunter.py --run
+EnvironmentFile=-%h/.config/oracle-hunter/telegram.env
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartPreventExitStatus=2
+RestartSec=120
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
